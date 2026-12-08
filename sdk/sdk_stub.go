@@ -160,13 +160,26 @@ var (
 	testSp1Verdict  = false
 	testHaltOnAbort = false
 	testLogs        []string
+	testCaller      = "hive:owner"
+	testTimestamp   = ""
 )
+
+// testEnv is the env for testCaller (active authority) at testTimestamp ("" =
+// no block.timestamp).
+func testEnv() string {
+	env := `{"contract.id":"contract:test","msg.caller":"` + testCaller + `","msg.sender":"` + testCaller + `","msg.required_auths":["` + testCaller + `"]`
+	if testTimestamp != "" {
+		env += `,"block.timestamp":"` + testTimestamp + `"`
+	}
+	return env + "}"
+}
 
 // ResetTestState clears the store and env and makes every proof fail to verify.
 func ResetTestState() {
 	testState = map[string]string{}
 	testEnvKeys = map[string]string{"contract.owner": "hive:owner"}
-	testEnvJSON = `{"contract.id":"contract:test","msg.caller":"hive:owner","msg.sender":"hive:owner","msg.required_auths":["hive:owner"]}`
+	testCaller, testTimestamp = "hive:owner", ""
+	testEnvJSON = testEnv()
 	testSp1Verdict = false
 	testHaltOnAbort = false
 	testLogs = nil
@@ -177,7 +190,14 @@ func TestLogs() []string { return testLogs }
 
 // SetTestCaller makes addr the caller and sender (active authority).
 func SetTestCaller(addr string) {
-	testEnvJSON = `{"contract.id":"contract:test","msg.caller":"` + addr + `","msg.sender":"` + addr + `","msg.required_auths":["` + addr + `"]}`
+	testCaller = addr
+	testEnvJSON = testEnv()
+}
+
+// SetTestTimestamp sets the Hive block time (block.timestamp) the env carries.
+func SetTestTimestamp(ts string) {
+	testTimestamp = ts
+	testEnvJSON = testEnv()
 }
 
 // SetTestEnvJSON replaces the whole env (e.g. a posting-only signer).

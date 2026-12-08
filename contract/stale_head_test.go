@@ -1,0 +1,234 @@
+package main
+
+import (
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"zk-header-verifier/sdk"
+)
+
+// STALE-HEAD-1: a proof may start only from a beacon head at most 7 days old by
+// Hive block time (Across SP1Helios MAX_SLOT_AGE); past that only the owner's
+// timelocked rebootstrap restarts proofs.
+
+const (
+	sepolia = uint64(11155111)
+	day     = uint64(24 * 3600)
+)
+
+// envAt makes caller the signer (active authority) at Hive height h and Hive
+// time unix; ts overrides the time's text when not empty.
+func envAt(caller string, h, unix uint64, ts string) {
+	if ts == "" {
+		ts = time.Unix(int64(unix), 0).UTC().Format("2006-01-02T15:04:05")
+	}
+	sdk.SetTestEnvJSON(`{"contract.id":"contract:test","msg.caller":"` + caller + `","msg.sender":"` + caller +
+		`","msg.required_auths":["` + caller + `"],"block.height":` + strconv.FormatUint(h, 10) +
+		`,"block.timestamp":"` + ts + `"}`)
+}
+
+func headState() string {
+	get := func(k string) string {
+		if v := sdk.StateGetObject(k); v != nil {
+			return *v
+		}
+		return "-"
+	}
+	return "bh=" + get(KeyBeaconHead) + " h=" + get(KeyLastHeight) + " rbt=" + get(KeyRebootstrapTime)
+}
+
+func TestStaleHead_ProofFromAHeadOverSevenDaysOldIsRefused(t *testing.T) {
+	anchor := [32]byte{0xa1}
+	setupVerifier(t, 100, anchor)
+	chain := testChain(101, 4, anchor, 0)
+	t0 := slotTime(sepolia, 8192)
+
+	envAt("hive:owner", 1, t0+7*day+1, "")
+	before := headState()
+	if msg := call(submitProof, proveTip(chain[:2])); !strings.Contains(msg, "h old, over the 168 h limit") {
+		t.Fatalf("a proof from a head 7 days and 1 s old = %q, want refused", msg)
+	}
+	// Checked before the costly verify: a proof that would fail it gets the age refusal.
+	sdk.SetTestSp1Verdict(false)
+	if msg := call(submitProof, proveTip(chain[:2])); !strings.Contains(msg, "over the 168 h limit") {
+		t.Fatalf("a bad proof from a stale head = %q, want the age refusal first", msg)
+	}
+	sdk.SetTestSp1Verdict(true)
+	if after := headState(); after != before {
+		t.Fatalf("a refused proof changed state: %s -> %s", before, after)
+	}
+
+	envAt("hive:owner", 1, t0+7*day, "")
+	if msg := call(submitProof, proveTip(chain[:2])); msg != "" {
+		t.Fatalf("a proof from a head exactly 7 days old: %s", msg)
+	}
+	if getBeaconHead() != 8192+32 {
+		t.Fatalf("bh = %d, want 8224", getBeaconHead())
+	}
+}
+
+func TestStaleHead_HiveTimeBehindTheHeadOrUnreadable(t *testing.T) {
+	anchor := [32]byte{0xa1}
+	setupVerifier(t, 100, anchor)
+	chain := testChain(101, 4, anchor, 0)
+	for _, ts := range []string{"", "not a time", "2022-06-21 17:18:24"} {
+		sdk.SetTestTimestamp(ts)
+		if msg := call(submitProof, proveTip(chain[:2])); !strings.Contains(msg, "block time unreadable") {
+			t.Fatalf("block.timestamp %q: %q, want refused", ts, msg)
+		}
+	}
+	// RFC 3339 (the node's other layout) and a Hive time behind the slot time: age 0.
+	sdk.SetTestTimestamp(time.Unix(int64(slotTime(sepolia, 8192)-day), 0).UTC().Format(time.RFC3339))
+	if msg := call(submitProof, proveTip(chain[:2])); msg != "" {
+		t.Fatalf("a Hive time a day behind the head: %s", msg)
+	}
+}
+
+func TestStaleHead_MainnetHeadAndTestChains(t *testing.T) {
+	// The live mainnet verifier on 12-08: bh 15812864, 49 h old.
+	const live = uint64(15812864)
+	// Genesis times pinned apart from the map: the beacon API's genesis_time
+	// (/eth/v1/beacon/genesis, 12-08: mainnet 1606824023, Sepolia 1655733600)
+	// gives these start times for the live heads (mainnet bh 15812864, testnet
+	// bh 11730976, read 12-08).
+	for cid, want := range map[uint64]time.Time{
+		1:       time.Date(2026, 12, 6, 17, 33, 11, 0, time.UTC),
+		sepolia: time.Date(2026, 12, 5, 21, 15, 12, 0, time.UTC),
+	} {
+		slot := map[uint64]uint64{1: live, sepolia: 11730976}[cid]
+		if got := slotTime(cid, slot); got != uint64(want.Unix()) {
+			t.Fatalf("chain %d slot %d starts %s, want %s", cid, slot, time.Unix(int64(got), 0).UTC(), want)
+		}
+	}
+	anchor := [32]byte{0xa1}
+	chain := testChain(101, 4, anchor, 0)
+	mainnet := func() {
+		setupVerifier(t, 100, anchor)
+		sdk.StateSetObject(KeyExpectedChainId, "1")
+		sdk.StateSetObject(KeyBeaconHead, strconv.FormatUint(live, 10))
+		sdk.StateSetObject(SyncCommitteePrefix+strconv.FormatUint(syncPeriod(live), 10), strings.Repeat("22", 32))
+	}
+	mainnet()
+	setHiveTime(slotTime(1, live) + 7*day + 1)
+	if msg := call(submitProof, proveTip(chain[:2])); !strings.Contains(msg, "over the 168 h limit") {
+		t.Fatalf("mainnet head 7 days and 1 s old = %q, want refused", msg)
+	}
+	mainnet()
+	setHiveTime(slotTime(1, live) + 49*3600)
+	if msg := call(submitProof, proveTip(chain[:2])); msg != "" {
+		t.Fatalf("mainnet head 49 h old (12-08): %s", msg)
+	}
+	// A test deployment's chain has no beacon genesis time here: no bound.
+	setupVerifier(t, 100, anchor)
+	sdk.StateSetObject(KeyExpectedChainId, "31337")
+	setHiveTime(slotTime(sepolia, 8192) + 365*day)
+	if msg := call(submitProof, proveTip(chain[:2])); msg != "" {
+		t.Fatalf("a test chain's head a year old: %s", msg)
+	}
+}
+
+// rebootstrapTo is a rebootstrap payload for a checkpoint whose committee is the
+// one testPublicValues proves from (0x22...).
+func rebootstrapTo(head uint64) string {
+	return `{"head":` + strconv.FormatUint(head, 10) + `,"sync_committee_hash":"0x` + strings.Repeat("22", 32) + `"}`
+}
+
+func TestStaleHead_RebootstrapRestartsAStaleVerifier(t *testing.T) {
+	anchor := [32]byte{0xa1}
+	setupVerifier(t, 100, anchor)
+	chain := testChain(101, 6, anchor, 0)
+	t0 := slotTime(sepolia, 8192)
+	const checkpoint = uint64(3 * 8192) // period 3
+
+	envAt("hive:owner", 1000, t0+8*day, "")
+	if msg := call(propose, map[string]string{"action": "rebootstrap", "payload": rebootstrapTo(checkpoint)}); msg != "" {
+		t.Fatalf("propose rebootstrap: %s", msg)
+	}
+	id := uint64(1)
+	envAt("hive:owner", 1000+TimelockLong-1, t0+22*day, "")
+	if msg := call(execute, byID(id)); !strings.Contains(msg, "timelock not elapsed") {
+		t.Fatalf("execute before the timelock = %q", msg)
+	}
+	executed := t0 + 22*day
+	envAt("hive:owner", 1000+TimelockLong, executed, "")
+	if msg := call(execute, byID(id)); msg != "" {
+		t.Fatalf("execute rebootstrap on a stale head: %s", msg)
+	}
+	if got, want := headState(), "bh="+strconv.FormatUint(checkpoint, 10)+" h=100 rbt="+strconv.FormatUint(executed, 10); got != want {
+		t.Fatalf("after rebootstrap %s, want %s", got, want)
+	}
+	if sc := sdk.StateGetObject(SyncCommitteePrefix + "3"); sc == nil || *sc != strings.Repeat("22", 32) {
+		t.Fatalf("sc-3 = %v", sc)
+	}
+
+	// The checkpoint's slot is long past 7 days old; its age counts from the execution.
+	envAt("hive:anyone", 1000+TimelockLong+1, executed+7*day+1, "")
+	if msg := call(submitProof, proveTip(chain[:2])); !strings.Contains(msg, "over the 168 h limit") {
+		t.Fatalf("the first proof 7 days and 1 s after the rebootstrap = %q, want refused", msg)
+	}
+	envAt("hive:anyone", 1000+TimelockLong+1, executed+6*day, "")
+	if msg := call(submitProof, proveTip(chain[:2])); msg != "" {
+		t.Fatalf("the first proof 6 days after the rebootstrap: %s", msg)
+	}
+	if got, want := headState(), "bh="+strconv.FormatUint(checkpoint+32, 10)+" h=102 rbt=-"; got != want {
+		t.Fatalf("after the first proof %s, want %s (the proven head's age counts from its slot again)", got, want)
+	}
+}
+
+func TestStaleHead_RebootstrapRefusals(t *testing.T) {
+	anchor := [32]byte{0xa1}
+	t0 := slotTime(sepolia, 8192)
+	setupVerifier(t, 100, anchor)
+
+	envAt("hive:mallory", 1000, t0+8*day, "")
+	if msg := call(propose, map[string]string{"action": "rebootstrap", "payload": rebootstrapTo(3 * 8192)}); msg == "" {
+		t.Fatal("a non-owner proposed a rebootstrap")
+	}
+	envAt("hive:owner", 1000, t0+8*day, "")
+	for payload, want := range map[string]string{
+		rebootstrapTo(8192):                           "past the stored beacon head",
+		rebootstrapTo(100):                            "past the stored beacon head",
+		`{"head":24576,"sync_committee_hash":"0x22"}`: "32-byte hex",
+		`{"head":24576,"sync_committee_hash":"0x` + NoNextSyncCommittee + `"}`: "no-committee sentinel",
+		`{"head":"x"}`: "invalid payload JSON",
+	} {
+		if msg := call(propose, map[string]string{"action": "rebootstrap", "payload": payload}); !strings.Contains(msg, want) {
+			t.Fatalf("propose rebootstrap %s = %q, want %q", payload, msg, want)
+		}
+	}
+
+	// A head proofs still continue from is never replaced, on a public chain or a test one.
+	for _, cid := range []string{"11155111", "31337"} {
+		setupVerifier(t, 100, anchor)
+		sdk.StateSetObject(KeyExpectedChainId, cid)
+		envAt("hive:owner", 1000, t0+day, "")
+		if msg := call(propose, map[string]string{"action": "rebootstrap", "payload": rebootstrapTo(3 * 8192)}); msg != "" {
+			t.Fatalf("propose: %s", msg)
+		}
+		before := headState()
+		envAt("hive:owner", 1000+TimelockLong, t0+7*day, "")
+		if msg := call(execute, byID(1)); !strings.Contains(msg, "not stale") {
+			t.Fatalf("chain %s: execute on a head 7 days old = %q, want refused", cid, msg)
+		}
+		if after := headState(); after != before {
+			t.Fatalf("a refused rebootstrap changed state: %s -> %s", before, after)
+		}
+	}
+
+	// A period whose committee is already trusted keeps it.
+	setupVerifier(t, 100, anchor)
+	envAt("hive:owner", 1000, t0+8*day, "")
+	if msg := call(propose, map[string]string{"action": "rebootstrap", "payload": rebootstrapTo(3 * 8192)}); msg != "" {
+		t.Fatalf("propose: %s", msg)
+	}
+	sdk.StateSetObject(SyncCommitteePrefix+"3", strings.Repeat("33", 32))
+	envAt("hive:owner", 1000+TimelockLong, t0+22*day, "")
+	if msg := call(execute, byID(1)); !strings.Contains(msg, "different sync committee is already trusted") {
+		t.Fatalf("execute over a trusted committee = %q, want refused", msg)
+	}
+	if getBeaconHead() != 8192 {
+		t.Fatalf("bh moved to %d", getBeaconHead())
+	}
+}
