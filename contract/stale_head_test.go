@@ -203,7 +203,7 @@ func TestStaleHead_RebootstrapRefusals(t *testing.T) {
 	for _, cid := range []string{"11155111", "31337"} {
 		setupVerifier(t, 100, anchor)
 		sdk.StateSetObject(KeyExpectedChainId, cid)
-		envAt("hive:owner", 1000, t0+day, "")
+		envAt("hive:owner", 1000, t0+3*day, "") // the checkpoint's slot time is t0 + 2.3 d
 		if msg := call(propose, map[string]string{"action": "rebootstrap", "payload": rebootstrapTo(3 * 8192)}); msg != "" {
 			t.Fatalf("propose: %s", msg)
 		}
@@ -230,5 +230,59 @@ func TestStaleHead_RebootstrapRefusals(t *testing.T) {
 	}
 	if getBeaconHead() != 8192 {
 		t.Fatalf("bh moved to %d", getBeaconHead())
+	}
+}
+
+// R1-FUTURE-CHECKPOINT (clauderfly-ff 12-08): a head whose slot time is still
+// ahead of the Hive time is refused at propose (and again at execute); before,
+// a mistyped slot executed, read 0 days old until that time, and every later
+// rebootstrap was refused as "not stale".
+func TestStaleHead_RebootstrapToAFutureSlotIsRefused(t *testing.T) {
+	anchor := [32]byte{0xa1}
+	t0 := slotTime(sepolia, 8192)
+	const checkpoint = uint64(3 * 8192)
+	now := slotTime(sepolia, checkpoint)
+	cases := []struct {
+		name    string
+		head    uint64
+		unix    uint64
+		ts      string
+		refused string
+	}{
+		{"typo, ~9 years ahead", checkpoint * 1000, t0 + 8*day, "", "does not exist yet"},
+		{"far beyond uint64 slot time", ^uint64(0), t0 + 8*day, "", "does not exist yet"},
+		{"one slot ahead", checkpoint + 1, now, "", "does not exist yet"},
+		{"slot time = Hive time", checkpoint, now, "", ""},
+		{"Hive time before the beacon genesis", checkpoint, 1655733600 - 1, "", "does not exist yet"},
+		{"unreadable Hive time", checkpoint, 0, "12/08/2026", "block time unreadable"},
+	}
+	for _, c := range cases {
+		setupVerifier(t, 100, anchor)
+		envAt("hive:owner", 1000, c.unix, c.ts)
+		msg := call(propose, map[string]string{"action": "rebootstrap", "payload": rebootstrapTo(c.head)})
+		if (c.refused == "" && msg != "") || !strings.Contains(msg, c.refused) {
+			t.Fatalf("%s: propose = %q, want %q", c.name, msg, c.refused)
+		}
+	}
+
+	// ff's PoC: the typo is refused, so the owner proposes the right slot and the
+	// verifier restarts; a test chain (no genesis time) keeps no time bound.
+	setupVerifier(t, 100, anchor)
+	envAt("hive:owner", 1000, t0+8*day, "")
+	if msg := call(propose, map[string]string{"action": "rebootstrap", "payload": rebootstrapTo(checkpoint * 1000)}); !strings.Contains(msg, "does not exist yet") {
+		t.Fatalf("typo propose = %q", msg)
+	}
+	if msg := call(propose, map[string]string{"action": "rebootstrap", "payload": rebootstrapTo(checkpoint)}); msg != "" {
+		t.Fatalf("propose: %s", msg)
+	}
+	envAt("hive:owner", 1000+TimelockLong, t0+22*day, "")
+	if msg := call(execute, byID(1)); msg != "" {
+		t.Fatalf("execute: %s", msg)
+	}
+	setupVerifier(t, 100, anchor)
+	sdk.StateSetObject(KeyExpectedChainId, "31337")
+	envAt("hive:owner", 1000, t0+8*day, "")
+	if msg := call(propose, map[string]string{"action": "rebootstrap", "payload": rebootstrapTo(checkpoint * 1000)}); msg != "" {
+		t.Fatalf("test chain propose: %s", msg)
 	}
 }

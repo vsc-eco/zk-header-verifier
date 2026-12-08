@@ -1536,12 +1536,9 @@ func blockTime(ts string) (uint64, bool) {
 	return 0, false
 }
 
-// beaconHeadAge is how old the stored beacon head is by Hive block time: from
-// its slot time, or from a later rebootstrap; 0 when the Hive time is behind
-// it. bounded is false on a chain with no known beacon genesis time (a test
-// deployment). An unreadable block time aborts: the node always supplies one,
-// and without it the bound cannot hold.
-func beaconHeadAge(fn string) (age uint64, bounded bool) {
+// beaconGenesis is the beacon genesis time of the verifier's chain; known is
+// false on a chain with no known genesis time (a test deployment).
+func beaconGenesis() (genesis uint64, known bool) {
 	cidPtr := sdk.StateGetObject(KeyExpectedChainId)
 	if cidPtr == nil {
 		return 0, false
@@ -1550,14 +1547,31 @@ func beaconHeadAge(fn string) (age uint64, bounded bool) {
 	if err != nil {
 		return 0, false
 	}
-	genesis, known := beaconGenesisTime[cid]
+	genesis, known = beaconGenesisTime[cid]
+	return genesis, known
+}
+
+// requireBlockTime is the Hive block time; unreadable aborts: the node always
+// supplies one, and without it the time bounds cannot hold.
+func requireBlockTime(what, fn string) uint64 {
+	now, ok := blockTime(sdk.GetEnv().Timestamp)
+	if !ok {
+		ce.Abort(ce.ErrState, "block time unreadable: "+what, fn)
+	}
+	return now
+}
+
+// beaconHeadAge is how old the stored beacon head is by Hive block time: from
+// its slot time, or from a later rebootstrap; 0 when the Hive time is behind
+// it. bounded is false on a chain with no known beacon genesis time (a test
+// deployment). An unreadable block time aborts: the node always supplies one,
+// and without it the bound cannot hold.
+func beaconHeadAge(fn string) (age uint64, bounded bool) {
+	genesis, known := beaconGenesis()
 	if !known {
 		return 0, false
 	}
-	now, ok := blockTime(sdk.GetEnv().Timestamp)
-	if !ok {
-		ce.Abort(ce.ErrState, "block time unreadable: the beacon head's age cannot be checked", fn)
-	}
+	now := requireBlockTime("the beacon head's age cannot be checked", fn)
 	start := ^uint64(0)
 	if head := getBeaconHead(); head <= (start-genesis)/SecondsPerSlot {
 		start = genesis + head*SecondsPerSlot
@@ -1886,6 +1900,17 @@ func parseRebootstrap(payload, fn string) (uint64, string) {
 	}
 	if p.Head <= getBeaconHead() {
 		ce.Abort(ce.ErrInput, "rebootstrap: head must be past the stored beacon head "+strconv.FormatUint(getBeaconHead(), 10), fn)
+	}
+	// A head whose slot time is still ahead of the Hive time does not exist on
+	// the beacon chain, so no proof can start from it, and its age would read 0
+	// until that time, refusing every later rebootstrap as "not stale"
+	// (R1-FUTURE-CHECKPOINT, e.g. a mistyped slot).
+	if genesis, known := beaconGenesis(); known {
+		now := requireBlockTime("the rebootstrap head's slot time cannot be checked", fn)
+		if now < genesis || p.Head > (now-genesis)/SecondsPerSlot {
+			ce.Abort(ce.ErrInput, "rebootstrap: head (slot "+strconv.FormatUint(p.Head, 10)+
+				") is later than the current block time: that beacon slot does not exist yet", fn)
+		}
 	}
 	committee := normalizeHash32(p.SyncCommitteeHash, "sync_committee_hash")
 	if committee == NoNextSyncCommittee {
