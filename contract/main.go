@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strconv"
+	"time"
 	ce "zk-header-verifier/contract/contracterrors"
 	"zk-header-verifier/sdk"
 )
@@ -193,6 +194,32 @@ type InitContractParams struct {
 var canonicalGenesisRoot = map[uint64]string{
 	1:        "4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95", // Ethereum mainnet
 	11155111: "d8ea171f3c94aea21ebc42a1ed61052acf3f9209c00e4efbaaddac09ed9b8078", // Sepolia
+}
+
+// STALE-HEAD-1: a proof may start only from a beacon head at most
+// MaxHeadAgeSeconds old by Hive block time. A sync committee's signatures are
+// not slashable and an old committee's validators may have exited, so 2/3 of
+// an old committee could sign a forged chain from a stale head; the bound keeps
+// every proof's start committee recent. Same rule and limit as Across's
+// SP1Helios (contracts/sp1-helios/SP1Helios.sol:181, MAX_SLOT_AGE = 1 weeks,
+// PreviousHeadTooOld). The operator re-proves once the head is 5 days old
+// (sp1-helios-magi magi_operator.rs max_head_age), so it has two days to land
+// a proof; past the bound only the owner's timelocked rebootstrap restarts
+// proofs.
+const (
+	MaxHeadAgeSeconds = uint64(7 * 24 * 3600)
+	SecondsPerSlot    = uint64(12)
+	// KeyRebootstrapTime: the Hive time (unix seconds) a rebootstrap set the
+	// beacon head; the head's age counts from then until a proof moves it.
+	KeyRebootstrapTime = "rbt"
+)
+
+// beaconGenesisTime is each public chain's beacon genesis time (helios
+// ethereum/src/config/networks.rs), keyed like canonicalGenesisRoot. Any other
+// chain is a test deployment (A05), whose head has no age bound.
+var beaconGenesisTime = map[uint64]uint64{
+	1:        1606824023, // Ethereum mainnet
+	11155111: 1655733600, // Sepolia
 }
 
 //go:wasmexport init
@@ -506,6 +533,10 @@ func submitProof(input *string) *string {
 		ce.Abort(ce.ErrInput, "public_values too short or odd-length hex", "submitProof")
 	}
 
+	// STALE-HEAD-1: RV-4 below makes every proof start from the stored beacon
+	// head, so the head's age is checked here, before the costly verify.
+	requireFreshHead("submitProof")
+
 	// 1. Verify the ZK proof
 	result := sdk.Sp1VerifyGroth16(params.Proof, params.PublicValues, *sp1VkeyHash, *groth16Vk, *vkRoot)
 	if result != "true" {
@@ -651,6 +682,10 @@ func submitProof(input *string) *string {
 		storeTrustedCommittee(curPeriod+1, pf.nextSyncCommittee)
 	}
 	sdk.StateSetObject(KeyBeaconHead, strconv.FormatUint(pf.newHead, 10))
+	// The head is a proven one again: its age counts from its slot time.
+	if sdk.StateGetObject(KeyRebootstrapTime) != nil {
+		sdk.StateDeleteObject(KeyRebootstrapTime)
+	}
 
 	// The newest proven block's hash, 0x-prefixed (the form initContract stores
 	// initial_block_hash in). Informational since RP-9: nothing links to it.
@@ -1490,6 +1525,64 @@ func storeTrustedCommittee(period uint64, committee string) {
 // syncPeriod maps a beacon slot to its sync-committee period.
 func syncPeriod(slot uint64) uint64 { return slot / SlotsPerSyncPeriod }
 
+// blockTime reads the Hive block time the node supplies, in Hive's layout or
+// RFC 3339 (as account-mapping's mapping/handlers.go blockTime does).
+func blockTime(ts string) (uint64, bool) {
+	for _, layout := range []string{"2006-01-02T15:04:05", time.RFC3339} {
+		if t, err := time.Parse(layout, ts); err == nil && t.Unix() > 0 {
+			return uint64(t.Unix()), true
+		}
+	}
+	return 0, false
+}
+
+// beaconHeadAge is how old the stored beacon head is by Hive block time: from
+// its slot time, or from a later rebootstrap; 0 when the Hive time is behind
+// it. bounded is false on a chain with no known beacon genesis time (a test
+// deployment). An unreadable block time aborts: the node always supplies one,
+// and without it the bound cannot hold.
+func beaconHeadAge(fn string) (age uint64, bounded bool) {
+	cidPtr := sdk.StateGetObject(KeyExpectedChainId)
+	if cidPtr == nil {
+		return 0, false
+	}
+	cid, err := strconv.ParseUint(*cidPtr, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	genesis, known := beaconGenesisTime[cid]
+	if !known {
+		return 0, false
+	}
+	now, ok := blockTime(sdk.GetEnv().Timestamp)
+	if !ok {
+		ce.Abort(ce.ErrState, "block time unreadable: the beacon head's age cannot be checked", fn)
+	}
+	start := ^uint64(0)
+	if head := getBeaconHead(); head <= (start-genesis)/SecondsPerSlot {
+		start = genesis + head*SecondsPerSlot
+	}
+	if p := sdk.StateGetObject(KeyRebootstrapTime); p != nil {
+		if rbt, err := strconv.ParseUint(*p, 10, 64); err == nil && rbt > start {
+			start = rbt
+		}
+	}
+	if now <= start {
+		return 0, true
+	}
+	return now - start, true
+}
+
+// requireFreshHead aborts when the stored beacon head is older than
+// MaxHeadAgeSeconds (STALE-HEAD-1).
+func requireFreshHead(fn string) {
+	if age, bounded := beaconHeadAge(fn); bounded && age > MaxHeadAgeSeconds {
+		ce.Abort(ce.ErrTransaction, "beacon head (slot "+strconv.FormatUint(getBeaconHead(), 10)+") is "+
+			strconv.FormatUint((age+3599)/3600, 10)+" h old, over the "+strconv.FormatUint(MaxHeadAgeSeconds/3600, 10)+
+			" h limit: proofs from it are refused until the owner rebootstraps the verifier", fn)
+	}
+}
+
 // getBeaconHead returns the last accepted finalized beacon slot (0 if unset).
 func getBeaconHead() uint64 {
 	data := sdk.StateGetObject(KeyBeaconHead)
@@ -1530,11 +1623,11 @@ type PendingProposal struct {
 	Status       uint8  `json:"status"`
 }
 
-// timelockFor — only the two fund-affecting verifier actions are timelocked
-// and propose-able. Anything else is rejected (no silent passthrough).
+// timelockFor — only the fund-affecting verifier actions are timelocked and
+// propose-able. Anything else is rejected (no silent passthrough).
 func timelockFor(action string) (uint64, bool) {
 	switch action {
-	case "updateVkey", "setExpectedElfHash":
+	case "updateVkey", "setExpectedElfHash", "rebootstrap":
 		return TimelockLong, true
 	default:
 		return 0, false
@@ -1681,6 +1774,8 @@ func execute(input *string) *string {
 		applyUpdateVkey(pp.Payload)
 	case "setExpectedElfHash":
 		applySetExpectedElfHash(pp.Payload)
+	case "rebootstrap":
+		applyRebootstrap(pp.Payload)
 	default:
 		ce.Abort(ce.ErrState, "execute: unknown action", "execute")
 	}
@@ -1772,5 +1867,54 @@ func validateActionPayload(action, payload string) {
 			ce.Abort(ce.ErrJson, "propose(setExpectedElfHash): invalid payload JSON", "propose")
 		}
 		normalizeElfHash(p.Hash) // aborts on bad shape
+	case "rebootstrap":
+		parseRebootstrap(payload, "propose")
 	}
+}
+
+// parseRebootstrap reads a rebootstrap payload {"head": slot,
+// "sync_committee_hash": hex}: a finalized checkpoint past the stored beacon
+// head and the hash of its period's sync committee, as init's initial_head and
+// initial_sync_committee_hash. Aborts on a bad payload.
+func parseRebootstrap(payload, fn string) (uint64, string) {
+	var p struct {
+		Head              uint64 `json:"head"`
+		SyncCommitteeHash string `json:"sync_committee_hash"`
+	}
+	if err := json.Unmarshal([]byte(payload), &p); err != nil {
+		ce.Abort(ce.ErrJson, "rebootstrap: invalid payload JSON", fn)
+	}
+	if p.Head <= getBeaconHead() {
+		ce.Abort(ce.ErrInput, "rebootstrap: head must be past the stored beacon head "+strconv.FormatUint(getBeaconHead(), 10), fn)
+	}
+	committee := normalizeHash32(p.SyncCommitteeHash, "sync_committee_hash")
+	if committee == NoNextSyncCommittee {
+		ce.Abort(ce.ErrInput, "rebootstrap: sync_committee_hash is the no-committee sentinel", fn)
+	}
+	return p.Head, committee
+}
+
+// applyRebootstrap (STALE-HEAD-1) restarts proofs on a verifier whose beacon
+// head is past MaxHeadAgeSeconds, so no proof can move it: it trusts the
+// proposal's checkpoint as init trusts initial_head, behind the same 400K-block
+// timelock as a vkey change (watchers compare the committee hash with the
+// beacon chain while it runs). It never replaces a head proofs still continue
+// from. The checkpoint is about as old as the timelock by now, so its age
+// counts from this execution: the first proof from it must land within
+// MaxHeadAgeSeconds. Stored headers and the proven tip are kept, so a
+// withdrawal pending on them can still confirm or expire.
+func applyRebootstrap(payload string) {
+	head, committee := parseRebootstrap(payload, "execute")
+	if age, bounded := beaconHeadAge("execute"); !bounded || age <= MaxHeadAgeSeconds {
+		ce.Abort(ce.ErrState, "execute(rebootstrap): the beacon head is not stale; proofs still continue from it", "execute")
+	}
+	key := SyncCommitteePrefix + strconv.FormatUint(syncPeriod(head), 10)
+	if existing := sdk.StateGetObject(key); existing != nil && *existing != "" && *existing != committee {
+		ce.Abort(ce.ErrState, "execute(rebootstrap): a different sync committee is already trusted for period "+
+			strconv.FormatUint(syncPeriod(head), 10), "execute")
+	}
+	now, _ := blockTime(sdk.GetEnv().Timestamp) // readable: beaconHeadAge checked it
+	sdk.StateSetObject(key, committee)
+	sdk.StateSetObject(KeyBeaconHead, strconv.FormatUint(head, 10))
+	sdk.StateSetObject(KeyRebootstrapTime, strconv.FormatUint(now, 10))
 }

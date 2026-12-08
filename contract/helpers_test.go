@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"zk-header-verifier/sdk"
 
@@ -134,6 +135,8 @@ func setupVerifier(t *testing.T, lastHeight uint64, anchor [32]byte) {
 	} {
 		sdk.StateSetObject(k, v)
 	}
+	// An hour past the head's slot time (STALE-HEAD-1 bounds its age).
+	setHiveTime(slotTime(11155111, 8192) + 3600)
 	t.Cleanup(sdk.ResetTestState)
 }
 
@@ -182,4 +185,12 @@ func wantHeader(h testHeader) string {
 		b = appendUint64(b, v)
 	}
 	return string(b)
+}
+
+// slotTime is a beacon slot's start time on chain cid.
+func slotTime(cid, slot uint64) uint64 { return beaconGenesisTime[cid] + slot*SecondsPerSlot }
+
+// setHiveTime makes unix the Hive block time, in the node's layout.
+func setHiveTime(unix uint64) {
+	sdk.SetTestTimestamp(time.Unix(int64(unix), 0).UTC().Format("2006-01-02T15:04:05"))
 }
