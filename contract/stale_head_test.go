@@ -197,7 +197,8 @@ func TestStaleHead_RebootstrapRefusals(t *testing.T) {
 		rebootstrapTo(100):                            "past the stored beacon head",
 		`{"head":24576,"sync_committee_hash":"0x22"}`: "32-byte hex",
 		`{"head":24576,"sync_committee_hash":"0x` + NoNextSyncCommittee + `"}`: "no-committee sentinel",
-		`{"head":"x"}`: "invalid payload JSON",
+		`{"head":"x","sync_committee_hash":1}`:                                 "invalid payload JSON",
+		`{"head":24576,"head":24608,"sync_committee_hash":"0x22"}`:             "exactly once",
 	} {
 		if msg := call(propose, map[string]string{"action": "rebootstrap", "payload": payload}); !strings.Contains(msg, want) {
 			t.Fatalf("propose rebootstrap %s = %q, want %q", payload, msg, want)
@@ -229,7 +230,7 @@ func TestStaleHead_RebootstrapRefusals(t *testing.T) {
 		t.Fatalf("propose: %s", msg)
 	}
 	sdk.StateSetObject(SyncCommitteePrefix+"3", strings.Repeat("33", 32))
-	envAt("hive:owner", 1000+RebootstrapTimelock, t0+22*day, "")
+	envAt("hive:owner", 1000+RebootstrapTimelock, t0+9*day, "")
 	if msg := call(execute, byID(1)); !strings.Contains(msg, "different sync committee is already trusted") {
 		t.Fatalf("execute over a trusted committee = %q, want refused", msg)
 	}
@@ -280,7 +281,7 @@ func TestStaleHead_RebootstrapToAFutureSlotIsRefused(t *testing.T) {
 	if msg := call(propose, map[string]string{"action": "rebootstrap", "payload": rebootstrapTo(checkpoint)}); msg != "" {
 		t.Fatalf("propose: %s", msg)
 	}
-	envAt("hive:owner", 1000+RebootstrapTimelock, t0+22*day, "")
+	envAt("hive:owner", 1000+RebootstrapTimelock, t0+9*day, "")
 	if msg := call(execute, byID(1)); msg != "" {
 		t.Fatalf("execute: %s", msg)
 	}
@@ -289,5 +290,29 @@ func TestStaleHead_RebootstrapToAFutureSlotIsRefused(t *testing.T) {
 	envAt("hive:owner", 1000, t0+7*day, "")
 	if msg := call(propose, map[string]string{"action": "rebootstrap", "payload": rebootstrapTo(checkpoint * 1000)}); msg != "" {
 		t.Fatalf("test chain propose: %s", msg)
+	}
+}
+
+// A checkpoint no proof could start from once the restart is in force would cost another 48 hours.
+func TestStaleHead_RebootstrapToAnOldCheckpointIsRefused(t *testing.T) {
+	const checkpoint = uint64(3 * 8192)
+	at := slotTime(sepolia, checkpoint)
+	ask := map[string]string{"action": "rebootstrap", "payload": rebootstrapTo(checkpoint)}
+	setupVerifier(t, 100, [32]byte{0xa1})
+	envAt("hive:owner", 1000, at+5*day+1, "")
+	if msg := call(propose, ask); !strings.Contains(msg, "newer checkpoint") {
+		t.Fatalf("5 days and 1 s old at propose = %q, want refused", msg)
+	}
+	envAt("hive:owner", 1000, at+5*day, "")
+	if msg := call(propose, ask); msg != "" {
+		t.Fatalf("5 days old at propose: %s", msg)
+	}
+	envAt("hive:owner", 1000+RebootstrapTimelock, at+7*day+1, "")
+	if msg := call(execute, byID(1)); !strings.Contains(msg, "newer checkpoint") || getBeaconHead() != 8192 {
+		t.Fatalf("7 days and 1 s old at execute = %q, head %d", msg, getBeaconHead())
+	}
+	envAt("hive:owner", 1000+RebootstrapTimelock, at+7*day, "")
+	if msg := call(execute, byID(1)); msg != "" || getBeaconHead() != checkpoint {
+		t.Fatalf("7 days old at execute: %q, head %d", msg, getBeaconHead())
 	}
 }

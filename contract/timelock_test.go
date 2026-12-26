@@ -16,7 +16,7 @@ import (
 // A key of the node's shape: 288 bytes of points, the number of input points
 // (6), then 6 x 32 bytes.
 var (
-	newVk       = strings.Repeat("a2", 288) + "00000006" + strings.Repeat("a2", 6*32)
+	newVk       = strings.Repeat("a2", 288) + "00000006" + strings.Repeat("a2", 6*32) + strings.Repeat("00", 8)
 	newRoot     = strings.Repeat("b2", 32)
 	newHash     = strings.Repeat("c2", 32)
 	rotatedVkey = `{"groth16_vk":"0x` + newVk + `","vk_root":"0x` + newRoot + `","sp1_vkey_hash":"0x` + newHash + `"}`
@@ -37,6 +37,62 @@ func TestTimelock_ABrokenKeyIsRefusedAtPropose(t *testing.T) {
 		if msg := call(propose, map[string]string{"action": "updateVkey", "payload": p}); msg == "" {
 			t.Errorf("%s: proposed", name)
 		}
+	}
+}
+
+// A second value of a field, in the same or another spelling, inside the action
+// or around it, is refused.
+func TestTimelock_AFieldNamedTwiceIsRefusedAtPropose(t *testing.T) {
+	setupTimelock(t)
+	at("hive:owner", 1000)
+	other := strings.Repeat("9", 64)
+	for name, p := range map[string]string{
+		"same name":       strings.TrimSuffix(rotatedVkey, "}") + `,"vk_root":"` + other + `"}`,
+		"other spelling":  strings.TrimSuffix(rotatedVkey, "}") + `,"VK_Root":"` + other + `"}`,
+		"escaped name":    strings.TrimSuffix(rotatedVkey, "}") + `,"vk\u005froot":"` + other + `"}`,
+		"a field unknown": strings.TrimSuffix(rotatedVkey, "}") + `,"note":"x"}`,
+	} {
+		if msg := call(propose, map[string]string{"action": "updateVkey", "payload": p}); !strings.Contains(msg, "exactly once") {
+			t.Errorf("%s: %q", name, msg)
+		}
+	}
+	b, _ := json.Marshal(map[string]string{"action": "updateVkey", "payload": rotatedVkey})
+	twice := strings.TrimSuffix(string(b), "}") + `,"Action":"setExpectedElfHash"}`
+	if msg := call(propose, json.RawMessage(twice)); msg == "" {
+		t.Error("an action named twice was proposed")
+	}
+	if msg := call(propose, json.RawMessage(b)); msg != "" {
+		t.Errorf("the plain proposal: %s", msg)
+	}
+}
+
+// Two key changes wait; the newer one runs first (its keys were wanted sooner).
+// The older one must not put the replaced program back.
+func TestTimelock_AnOlderKeyChangeCannotFollowANewerOne(t *testing.T) {
+	setupTimelock(t)
+	older := strings.Replace(rotatedVkey, newRoot, strings.Repeat("7", 64), 1)
+	for i, p := range []string{older, rotatedVkey, rotatedVkey} {
+		at("hive:owner", 1000+uint64(i))
+		if msg := call(propose, map[string]string{"action": "updateVkey", "payload": p}); msg != "" {
+			t.Fatal(msg)
+		}
+	}
+	at("hive:owner", 1002+TimelockLong)
+	if msg := call(execute, byID(2)); msg != "" {
+		t.Fatal(msg)
+	}
+	root := *sdk.StateGetObject(KeyVkRoot)
+	if msg := call(execute, byID(1)); !strings.Contains(msg, "is newer") {
+		t.Errorf("the older proposal ran: %q", msg)
+	}
+	if got := *sdk.StateGetObject(KeyVkRoot); got != root {
+		t.Errorf("root %s, want %s", got, root)
+	}
+	if msg := call(execute, byID(3)); msg != "" {
+		t.Errorf("a still newer one: %s", msg)
+	}
+	if msg := call(cancelProposal, byID(1)); msg != "" {
+		t.Errorf("the older one cannot be cancelled: %s", msg)
 	}
 }
 
@@ -235,6 +291,48 @@ func TestTimelock_EveryStatusChangeIsLogged(t *testing.T) {
 			g["actor"] != w.actor || g["payloadHash"] != "0x"+pp.PayloadHash ||
 			g["queueHeight"] != strconv.FormatUint(pp.QueueHeight, 10) || g["execHeight"] != strconv.FormatUint(pp.ExecHeight, 10) {
 			t.Fatalf("log %d = %v, want proposal %d %s status %d by %s (hash 0x%s)", i, g, w.id, w.action, w.status, w.actor, pp.PayloadHash)
+		}
+	}
+}
+
+// A key that is cut off, has bytes too many or a prefix the node does not read would
+// refuse every proof 14 days later.
+func TestTimelock_AKeyTheNodeCannotReadIsRefusedAtPropose(t *testing.T) {
+	setupVerifier(t, 100, [32]byte{0xa1})
+	envAt("hive:owner", 1000, slotTime(sepolia, 8192), "")
+	for name, p := range map[string]string{
+		"last byte missing":    strings.Replace(rotatedVkey, newVk, newVk[:len(newVk)-2], 1),
+		"last 8 bytes missing": strings.Replace(rotatedVkey, newVk, newVk[:len(newVk)-16], 1),
+		"a byte too many":      strings.Replace(rotatedVkey, newVk, newVk+"00", 1),
+		"0X before the root":   strings.Replace(rotatedVkey, "0x"+newRoot, "0X"+newRoot, 1),
+		"0X before the hash":   strings.Replace(rotatedVkey, "0x"+newHash, "0X"+newHash, 1),
+	} {
+		if p == rotatedVkey {
+			t.Fatalf("%s: the case changes nothing", name)
+		}
+		if msg := call(propose, map[string]string{"action": "updateVkey", "payload": p}); msg == "" {
+			t.Errorf("%s: taken", name)
+		}
+	}
+	if msg := call(propose, map[string]string{"action": "updateVkey", "payload": rotatedVkey}); msg != "" {
+		t.Errorf("the right key: %s", msg)
+	}
+}
+
+// The number a signer reads is the one that runs or is cancelled.
+func TestTimelock_OneProposalNumberOnly(t *testing.T) {
+	for name, f := range map[string]func(*string) *string{"execute": execute, "cancelProposal": cancelProposal} {
+		for _, in := range []string{`{"proposal_id":1,"Proposal_Id":2}`, `{"proposal_id":1,"proposal_id":2}`} {
+			setupVerifier(t, 100, [32]byte{0xa1})
+			first := proposeAt(t, 1000, "updateVkey", rotatedVkey)
+			_ = proposeAt(t, 1000, "setExpectedElfHash", `{"hash":"`+strings.Repeat("2", 64)+`"}`)
+			envAt("hive:owner", 1000+400_000, slotTime(sepolia, 8192), "")
+			if msg := call(f, json.RawMessage(in)); !strings.Contains(msg, "name one proposal_id") {
+				t.Errorf("%s %s = %q", name, in, msg)
+			}
+			if pp := loadProposal(2); pp.Status != StatusPending || first != 1 {
+				t.Errorf("%s %s touched proposal 2", name, in)
+			}
 		}
 	}
 }
