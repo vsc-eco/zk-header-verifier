@@ -1602,7 +1602,9 @@ func getBeaconHead() uint64 {
 // ===== F1 fix: admin propose/execute timelock (was contract/timelock.go) =====
 const (
 	KeyProposalCounter = "proposal_next_id"
-	ProposalPrefix     = "pr-"
+	// KeyVkeyProposal: the id of the newest updateVkey that was executed.
+	KeyVkeyProposal = "vkp"
+	ProposalPrefix  = "pr-"
 
 	// Fund-affecting timelock (~14 days at ~3s blocks) — same class as
 	// account-mapping's TimelockLong for setVault/setVerifierContract/vkey.
@@ -1728,6 +1730,13 @@ func propose(input *string) *string {
 	if !ok {
 		ce.Abort(ce.ErrInput, "propose: unknown or non-timelocked action", "propose")
 	}
+	// Go takes the last of two equal fields, in any spelling, so a second one would
+	// make the text ambiguous for a reviewer. Each field once is this many
+	// quotes (the checks below refuse a missing one).
+	want := map[string]int{"updateVkey": 12, "setExpectedElfHash": 4, "rebootstrap": 6}[req.Action]
+	if n := strings.Count(req.Payload, `"`); n != want || strings.Count(*input, `"`) != 8+n || strings.Contains(*input, `\u`) {
+		ce.Abort(ce.ErrInput, "propose: name each field of the action exactly once and no other", "propose")
+	}
 	// Validate the action payload up-front so a malformed proposal cannot
 	// sit for 14 days only to fail at execute time.
 	validateActionPayload(req.Action, req.Payload)
@@ -1760,8 +1769,8 @@ func execute(input *string) *string {
 	var req struct {
 		ProposalId uint64 `json:"proposal_id"`
 	}
-	if input == nil || json.Unmarshal([]byte(*input), &req) != nil {
-		ce.Abort(ce.ErrInput, "execute: invalid JSON", "execute")
+	if input == nil || strings.Count(*input, `"`) != 2 || json.Unmarshal([]byte(*input), &req) != nil {
+		ce.Abort(ce.ErrInput, "execute: name one proposal_id", "execute")
 	}
 	pp := loadProposal(req.ProposalId)
 	if pp == nil {
@@ -1784,7 +1793,12 @@ func execute(input *string) *string {
 	}
 	switch pp.Action {
 	case "updateVkey":
+		// An older proposal run after a newer one would put the replaced program back.
+		if last, _ := strconv.ParseUint(stateOr(KeyVkeyProposal, "0"), 10, 64); pp.ProposalId < last {
+			ce.Abort(ce.ErrState, "execute(updateVkey): proposal "+strconv.FormatUint(last, 10)+" is newer and already runs", "execute")
+		}
 		applyUpdateVkey(pp.Payload)
+		sdk.StateSetObject(KeyVkeyProposal, strconv.FormatUint(pp.ProposalId, 10))
 	case "setExpectedElfHash":
 		applySetExpectedElfHash(pp.Payload)
 	case "rebootstrap":
@@ -1806,8 +1820,8 @@ func cancelProposal(input *string) *string {
 	var req struct {
 		ProposalId uint64 `json:"proposal_id"`
 	}
-	if input == nil || json.Unmarshal([]byte(*input), &req) != nil {
-		ce.Abort(ce.ErrInput, "cancelProposal: invalid JSON", "cancelProposal")
+	if input == nil || strings.Count(*input, `"`) != 2 || json.Unmarshal([]byte(*input), &req) != nil {
+		ce.Abort(ce.ErrInput, "cancelProposal: name one proposal_id", "cancelProposal")
 	}
 	pp := loadProposal(req.ProposalId)
 	if pp == nil {
@@ -1876,8 +1890,11 @@ func validateActionPayload(action, payload string) {
 		// or mistyped value would refuse every proof until the next rotation.
 		normalizeHash32(p.VkRoot, "vk_root")
 		normalizeHash32(p.Sp1VkeyHash, "sp1_vkey_hash")
+		if strings.Contains(payload, "0X") {
+			ce.Abort(ce.ErrInput, "propose(updateVkey): write 0x, the node does not read 0X", "propose")
+		}
 		vk, err := hex.DecodeString(strings.TrimPrefix(p.Groth16Vk, "0x"))
-		if err != nil || len(vk) < 292 || uint64(len(vk)) < 292+32*uint64(binary.BigEndian.Uint32(vk[288:])) {
+		if err != nil || len(vk) < 292 || uint64(len(vk)) != 300+32*uint64(binary.BigEndian.Uint32(vk[288:])) {
 			ce.Abort(ce.ErrInput, "propose(updateVkey): groth16_vk is not a complete key", "propose")
 		}
 	case "setExpectedElfHash":
@@ -1917,6 +1934,15 @@ func parseRebootstrap(payload, fn string) (uint64, string) {
 		if now < genesis || p.Head > (now-genesis)/SecondsPerSlot {
 			ce.Abort(ce.ErrInput, "rebootstrap: head (slot "+strconv.FormatUint(p.Head, 10)+
 				") is later than the current block time: that beacon slot does not exist yet", fn)
+		}
+		// The first proof has to start before the checkpoint is too old, and a
+		// proposal waits RebootstrapTimelock (3 s a block) before that.
+		age := now - genesis - p.Head*SecondsPerSlot
+		if fn == "propose" {
+			age += RebootstrapTimelock * 3
+		}
+		if age > MaxHeadAgeSeconds {
+			ce.Abort(ce.ErrInput, "rebootstrap: no proof could start from this head any more once it is in force, take a newer checkpoint", fn)
 		}
 	}
 	committee := normalizeHash32(p.SyncCommitteeHash, "sync_committee_hash")
