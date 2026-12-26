@@ -36,8 +36,8 @@ func withNextCommittee(pv string, next string) string {
 	return pv[:at] + next + pv[at+64:]
 }
 
-// RV-4: a proof must start from the stored beacon head, not from any slot
-// whose committee happens to be trusted.
+// RV-4: a proof must start in the stored beacon head's committee period, at or
+// before it, not from any slot whose committee happens to be trusted.
 func TestRV4_ProofMustContinueTheStoredBeaconHead(t *testing.T) {
 	anchor := [32]byte{0xa1}
 	setupVerifier(t, 100, anchor)
@@ -47,8 +47,23 @@ func TestRV4_ProofMustContinueTheStoredBeaconHead(t *testing.T) {
 	if msg := call(submitProof, skip); !strings.Contains(msg, "does not continue the stored beacon head") {
 		t.Fatalf("a proof starting past the stored head = %q, want refused", msg)
 	}
-	if msg := call(submitProof, proveTip(batch)); msg != "" {
+	// A shorter proof lands while the operator's longer one is being made:
+	// both start in the head's committee period, so the operator's still counts.
+	long := map[string]any{"proof": "ab", "public_values": testPublicValues(head, head+96, batch[2]), "headers": headersJSON(batch)}
+	if msg := call(submitProof, proveTip(batch[:1])); msg != "" {
 		t.Fatalf("the proof from the stored head: %s", msg)
+	}
+	if msg := call(submitProof, long); msg != "" || getBeaconHead() != head+96 {
+		t.Fatalf("the longer proof from the head before: %q, head %d", msg, getBeaconHead())
+	}
+	// From an earlier period it is refused, although that committee is trusted too.
+	sdk.StateSetObject(KeyBeaconHead, "16384")
+	sdk.StateSetObject(SyncCommitteePrefix+"2", strings.Repeat("22", 32))
+	setHiveTime(slotTime(11155111, 16384+64))
+	next := testChain(104, 1, batch[2].hash, 0)
+	old := map[string]any{"proof": "ab", "public_values": testPublicValues(16352, 16416, next[0]), "headers": headersJSON(next)}
+	if msg := call(submitProof, old); !strings.Contains(msg, "does not continue the stored beacon head") {
+		t.Fatalf("a proof starting in an earlier period = %q, want refused", msg)
 	}
 }
 
