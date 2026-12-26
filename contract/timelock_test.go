@@ -13,7 +13,32 @@ import (
 // hash after deploy. These tests drive it end to end, and check every status
 // change is logged as account-mapping logs its own proposals.
 
-const rotatedVkey = `{"groth16_vk":"a2","vk_root":"b2","sp1_vkey_hash":"c2"}`
+// A key of the node's shape: 288 bytes of points, the number of input points
+// (6), then 6 x 32 bytes.
+var (
+	newVk       = strings.Repeat("a2", 288) + "00000006" + strings.Repeat("a2", 6*32)
+	newRoot     = strings.Repeat("b2", 32)
+	newHash     = strings.Repeat("c2", 32)
+	rotatedVkey = `{"groth16_vk":"0x` + newVk + `","vk_root":"0x` + newRoot + `","sp1_vkey_hash":"0x` + newHash + `"}`
+)
+
+// A mistyped or cut off key would refuse every proof until the next rotation.
+func TestTimelock_ABrokenKeyIsRefusedAtPropose(t *testing.T) {
+	setupTimelock(t)
+	at("hive:owner", 1000)
+	for name, p := range map[string]string{
+		"key cut off":      strings.Replace(rotatedVkey, newVk, newVk[:len(newVk)-2], 1),
+		"key too short":    strings.Replace(rotatedVkey, newVk, newVk[:400], 1),
+		"key not hex":      strings.Replace(rotatedVkey, newVk, "zz"+newVk[2:], 1),
+		"root one short":   strings.Replace(rotatedVkey, newRoot, newRoot[2:], 1),
+		"hash not hex":     strings.Replace(rotatedVkey, newHash, "xy"+newHash[2:], 1),
+		"hash is the root": strings.Replace(rotatedVkey, newHash, newHash+newRoot, 1),
+	} {
+		if msg := call(propose, map[string]string{"action": "updateVkey", "payload": p}); msg == "" {
+			t.Errorf("%s: proposed", name)
+		}
+	}
+}
 
 func setupTimelock(t *testing.T) {
 	t.Helper()
@@ -86,8 +111,8 @@ func TestTimelock_VkeyRotatesOnlyAfterTheTimelock(t *testing.T) {
 	if msg := call(execute, byID(id)); msg != "" {
 		t.Fatalf("execute at exec height: %s", msg)
 	}
-	if vkey() != "a2|b2|c2" || loadProposal(id).Status != StatusAccepted {
-		t.Fatalf("after execute: vkey %s status %d, want a2|b2|c2 accepted", vkey(), loadProposal(id).Status)
+	if vkey() != "0x"+newVk+"|0x"+newRoot+"|0x"+newHash || loadProposal(id).Status != StatusAccepted {
+		t.Fatalf("after execute: vkey %s status %d, want the new key accepted", vkey(), loadProposal(id).Status)
 	}
 	if msg := call(execute, byID(id)); !strings.Contains(msg, "not pending") {
 		t.Fatalf("second execute: %q, want not pending", msg)

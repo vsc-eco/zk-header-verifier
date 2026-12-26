@@ -134,6 +134,7 @@ func TestBinding_ALandedProofCannotBeReplayed(t *testing.T) {
 func TestBinding_RotatesThroughCommitteePeriods(t *testing.T) {
 	anchor := [32]byte{0xa1}
 	setupVerifier(t, 100, anchor)
+	setHiveTime(slotTime(11155111, 16448))
 	a := testChain(101, 1, anchor, 0)
 	if msg := call(submitProof, proofOut{prevHead: 8192, newHead: 16352, next: 0x33, tip: a[0]}.payload(a)); msg != "" {
 		t.Fatalf("proof with a next committee: %s", msg)
