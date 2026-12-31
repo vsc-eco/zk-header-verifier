@@ -39,6 +39,10 @@ const (
 	// 400K-block timelock — owned by Cluster B per v18 §AI).
 	KeyExpectedElfHash = "elfhash"
 
+	// KeyProver: the only account that may call submitProof, set by setProver.
+	// Unset or empty: anyone may, as before.
+	KeyProver = "prover"
+
 	// The chainId LABEL this verifier instance is bound to. Set at init from
 	// InitContractParams.ExpectedChainId. This is NOT a security check against
 	// the proof (the proof's committed chainId was spoofable); chain identity is
@@ -535,6 +539,7 @@ func submitProof(input *string) *string {
 	// STALE-HEAD-1: RV-4 below makes every proof start from the stored beacon
 	// head, so the head's age is checked here, before the costly verify.
 	requireFreshHead("submitProof")
+	requireProver()
 
 	// 1. Verify the ZK proof
 	result := sdk.Sp1VerifyGroth16(params.Proof, params.PublicValues, *sp1VkeyHash, *groth16Vk, *vkRoot)
@@ -1587,6 +1592,41 @@ func requireFreshHead(fn string) {
 			strconv.FormatUint((age+3599)/3600, 10)+" h old, over the "+strconv.FormatUint(MaxHeadAgeSeconds/3600, 10)+
 			" h limit: proofs from it are refused until the owner rebootstraps the verifier", fn)
 	}
+}
+
+// requireProver: with a prover set, only that account may submit a proof, in a
+// direct call signed with its active authority (Across SP1Helios.sol: update is
+// onlyRole(STATE_UPDATER_ROLE)). The proof itself is checked as before.
+func requireProver() {
+	prover := sdk.StateGetObject(KeyProver)
+	if prover == nil || *prover == "" { // the node returns "" for a key never set
+		return
+	}
+	env := sdk.GetEnv()
+	if !strings.EqualFold(env.Caller.String(), *prover) || !slices.Contains(env.Sender.RequiredAuths, env.Caller) {
+		ce.Abort(ce.ErrNoPermission, "only the set prover may submit a proof", "submitProof")
+	}
+}
+
+// setProver sets the only account that may submit proofs; "anyone" lets anyone
+// submit again. An empty payload is refused, so a call that lost its payload
+// opens nothing. Instant and owner-gated: every proof is still checked.
+//
+//go:wasmexport setProver
+func setProver(input *string) *string {
+	checkOwner()
+	prover := ""
+	if input != nil {
+		prover = *input
+	}
+	if prover == "anyone" {
+		prover = ""
+	} else if addr, ok := strings.CutPrefix(prover, "did:pkh:eip155:1:0x"); !ok || len(addr) != 40 || strings.Trim(addr, "0123456789abcdefABCDEF") != "" {
+		ce.Abort(ce.ErrInput, "prover must be did:pkh:eip155:1:0x and 40 hex digits, or anyone", "setProver")
+	}
+	sdk.StateSetObject(KeyProver, prover)
+	sdk.Log("prover_set " + prover)
+	return nil
 }
 
 // getBeaconHead returns the last accepted finalized beacon slot (0 if unset).
